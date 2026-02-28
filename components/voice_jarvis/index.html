@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: transparent;
+    padding: 6px 0;
+    overflow: hidden;
+  }
+  #row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  #dot {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    background: #475569;
+    flex-shrink: 0;
+  }
+  #dot.listening  { background: #22c55e; animation: pulse 1.8s ease-in-out infinite; }
+  #dot.awake      { background: #3b82f6; animation: pulse 0.7s ease-in-out infinite; }
+  #dot.executing  { background: #f59e0b; }
+  #dot.error      { background: #ef4444; }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%       { opacity: 0.4; transform: scale(1.3); }
+  }
+  #status { color: #94a3b8; font-size: 12px; }
+  #transcript {
+    color: #60a5fa;
+    font-size: 11px;
+    font-style: italic;
+    margin-top: 3px;
+    padding-left: 17px;
+    min-height: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #bar-wrap {
+    height: 2px;
+    background: #1e293b;
+    border-radius: 1px;
+    margin-top: 5px;
+    display: none;
+  }
+  #bar-fill {
+    height: 100%;
+    background: #3b82f6;
+    border-radius: 1px;
+    width: 100%;
+    transition: width 0.08s linear;
+  }
+</style>
+</head>
+<body>
+  <div id="row">
+    <div id="dot"></div>
+    <span id="status">Starting Jarvis...</span>
+  </div>
+  <div id="transcript"></div>
+  <div id="bar-wrap"><div id="bar-fill"></div></div>
+
+<script>
+(function () {
+  // ── DOM refs ──────────────────────────────────────────────────────────────
+  var dot        = document.getElementById('dot');
+  var statusEl   = document.getElementById('status');
+  var transcriptEl = document.getElementById('transcript');
+  var barWrap    = document.getElementById('bar-wrap');
+  var barFill    = document.getElementById('bar-fill');
+
+  // ── Config ────────────────────────────────────────────────────────────────
+  var SILENCE_MS   = 5000;
+  var WAKE_WORD    = 'jarvis';
+
+  // ── State ─────────────────────────────────────────────────────────────────
+  var wakeActive   = false;
+  var commandText  = '';
+  var silenceTimer = null;
+  var barInterval  = null;
+  var barStart     = null;
+  var lastSentId   = null;
+  var recognition  = null;
+  var initialized  = false;
+
+  // ── Indian-female TTS ─────────────────────────────────────────────────────
+  function getVoice() {
+    var voices = window.speechSynthesis.getVoices();
+    return (
+      voices.find(function(v) { return v.lang === 'en-IN' && /female|woman/i.test(v.name); }) ||
+      voices.find(function(v) { return v.lang === 'en-IN'; }) ||
+      voices.find(function(v) { return /india/i.test(v.name); }) ||
+      voices.find(function(v) { return v.lang === 'en-GB'; }) ||
+      voices.find(function(v) { return v.lang.startsWith('en'); }) ||
+      null
+    );
+  }
+
+  function speak(text, onDone) {
+    if (!window.speechSynthesis) { if (onDone) onDone(); return; }
+    window.speechSynthesis.cancel();
+    var u = new SpeechSynthesisUtterance(text);
+    u.lang  = 'en-IN';
+    u.rate  = 0.92;
+    u.pitch = 1.1;
+    var v = getVoice();
+    if (v) u.voice = v;
+    if (onDone) u.onend = onDone;
+    window.speechSynthesis.speak(u);
+  }
+
+  // ── Greeting ──────────────────────────────────────────────────────────────
+  function greet() {
+    if (sessionStorage.getItem('jarvis_greeted')) return;
+    sessionStorage.setItem('jarvis_greeted', '1');
+    speak(
+      "Hello! I am Jarvis, your executive assistant. " +
+      "I am always listening. Just say Jarvis followed by your command."
+    );
+  }
+
+  // ── Timer bar ─────────────────────────────────────────────────────────────
+  function startBar() {
+    barWrap.style.display = 'block';
+    barFill.style.width   = '100%';
+    barStart = Date.now();
+    clearInterval(barInterval);
+    barInterval = setInterval(function () {
+      var pct = Math.max(0, 100 - ((Date.now() - barStart) / SILENCE_MS * 100));
+      barFill.style.width = pct + '%';
+      if (pct <= 0) clearInterval(barInterval);
+    }, 60);
+  }
+  function stopBar() {
+    clearInterval(barInterval);
+    barWrap.style.display = 'none';
+    barFill.style.width   = '100%';
+  }
+
+  // ── Send transcript to Python ─────────────────────────────────────────────
+  function sendCommand(cmd) {
+    var id = Date.now();
+    lastSentId = id;
+    window.parent.postMessage({
+      isStreamlitMessage: true,
+      type:     'streamlit:setComponentValue',
+      value:    { text: cmd, id: id },
+      dataType: 'json'
+    }, '*');
+  }
+
+  // ── TTS feedback mapping ──────────────────────────────────────────────────
+  function feedbackFor(cmd) {
+    var t = cmd.toLowerCase();
+    if (/profile|about me/.test(t))                                    return 'Opening your profile';
+    if (/conference|scout|speaking|opport|events|find/.test(t))        return 'Searching for speaking opportunities';
+    if (/(write|draft|create|generate).*(about|on|regarding)/.test(t)) return 'Opening Article Studio with your topic';
+    if (/article|studio|linkedin|content/.test(t))                     return 'Opening Article Studio';
+    if (/draft|saved|previous/.test(t))                                return 'Opening your saved drafts';
+    if (/help|commands|what can/.test(t))
+      return 'You can say: go to my profile, scout conferences, write article about a topic, or show my drafts';
+    return 'Got it, processing your command';
+  }
+
+  // ── Execute after silence ─────────────────────────────────────────────────
+  function executeCommand(cmd) {
+    stopBar();
+    dot.className   = 'executing';
+    statusEl.textContent = '⚡ Got it!';
+    transcriptEl.textContent = '"' + cmd + '"';
+    wakeActive  = false;
+    commandText = '';
+
+    speak(feedbackFor(cmd), function () {
+      dot.className        = 'listening';
+      statusEl.textContent = 'Say "Jarvis…" to command';
+      transcriptEl.textContent = '';
+    });
+    sendCommand(cmd);
+  }
+
+  // ── Reset silence timer ───────────────────────────────────────────────────
+  function resetSilenceTimer() {
+    clearTimeout(silenceTimer);
+    startBar();
+    silenceTimer = setTimeout(function () {
+      if (wakeActive && commandText.trim()) {
+        executeCommand(commandText.trim());
+      } else {
+        // Wake word heard but no command followed
+        wakeActive  = false;
+        commandText = '';
+        stopBar();
+        dot.className        = 'listening';
+        statusEl.textContent = 'Say "Jarvis…" to command';
+        transcriptEl.textContent = '';
+      }
+    }, SILENCE_MS);
+  }
+
+  // ── Speech Recognition ────────────────────────────────────────────────────
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    dot.className        = 'error';
+    statusEl.textContent = '⚠ Use Chrome for voice';
+  } else {
+    recognition = new SR();
+    recognition.continuous      = true;
+    recognition.interimResults  = true;
+    recognition.lang            = 'en-IN';
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = function () {
+      dot.className        = 'listening';
+      statusEl.textContent = 'Say "Jarvis…" to command';
+    };
+
+    recognition.onresult = function (event) {
+      var transcript = '';
+      for (var i = event.resultIndex; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+      }
+      transcript = transcript.toLowerCase().trim();
+
+      if (!wakeActive) {
+        var idx = transcript.indexOf(WAKE_WORD);
+        if (idx !== -1) {
+          wakeActive  = true;
+          commandText = transcript.substring(idx + WAKE_WORD.length).trim();
+          dot.className        = 'awake';
+          statusEl.textContent = 'Listening for command…';
+          transcriptEl.textContent = commandText ? '"' + commandText + '"' : '…';
+          resetSilenceTimer();
+        }
+      } else {
+        // Already past wake word — accumulate the command portion
+        var idx2 = transcript.indexOf(WAKE_WORD);
+        commandText = (idx2 !== -1)
+          ? transcript.substring(idx2 + WAKE_WORD.length).trim()
+          : transcript;
+        transcriptEl.textContent = commandText ? '"' + commandText + '"' : '…';
+        resetSilenceTimer();
+      }
+    };
+
+    recognition.onerror = function (e) {
+      if (e.error === 'not-allowed') {
+        dot.className        = 'error';
+        statusEl.textContent = 'Mic blocked — please allow microphone';
+      } else if (e.error === 'no-speech' || e.error === 'aborted') {
+        // Normal — don't display
+      } else {
+        statusEl.textContent = 'Error: ' + e.error;
+      }
+    };
+
+    recognition.onend = function () {
+      // Keep it running continuously
+      setTimeout(function () {
+        try { recognition.start(); } catch (e) {}
+      }, 200);
+    };
+  }
+
+  // ── Streamlit component handshake ─────────────────────────────────────────
+  function init() {
+    if (initialized) return;
+    initialized = true;
+    if (recognition) {
+      try { recognition.start(); } catch (e) {}
+    }
+    // Greet after voices are ready
+    if (window.speechSynthesis) {
+      if (window.speechSynthesis.getVoices().length > 0) {
+        setTimeout(greet, 1000);
+      } else {
+        window.speechSynthesis.onvoiceschanged = function () {
+          setTimeout(greet, 500);
+        };
+        setTimeout(greet, 1500); // fallback
+      }
+    }
+  }
+
+  // Signal Streamlit we're ready
+  window.parent.postMessage(
+    { isStreamlitMessage: true, type: 'streamlit:componentReady', apiVersion: 1 },
+    '*'
+  );
+
+  window.addEventListener('message', function (e) {
+    if (e.data && e.data.type === 'streamlit:render') {
+      init();
+    }
+  });
+
+  // Safety fallback — init even if render event is missed
+  setTimeout(init, 500);
+})();
+</script>
+</body>
+</html>
